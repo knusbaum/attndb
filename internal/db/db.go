@@ -28,6 +28,7 @@ type DB struct {
 	passNorm map[string]heat.Normalizer
 
 	recallK      int
+	epsilon      float64
 	peakFraction float64
 }
 
@@ -47,8 +48,16 @@ type Option func(*DB)
 // WithNormalizer sets the per-pass score normalizer (default heat.MinMax).
 func WithNormalizer(n heat.Normalizer) Option { return func(d *DB) { d.norm = n } }
 
-// WithRecallK sets how many deposits each pass contributes (default 50).
+// WithRecallK sets how many deposits each pass contributes when the pass is
+// not calibrated (default 50). It also bounds calibration's own probes.
+// Calibrated passes are recalled by contribution instead; see WithEpsilon.
 func WithRecallK(k int) Option { return func(d *DB) { d.recallK = k } }
+
+// WithEpsilon sets the recall cutoff for calibrated passes (default 0.01):
+// every candidate whose contribution (pass weight times calibrated score) is
+// at least epsilon is recalled, however deep in the ranking. 0 recalls every
+// candidate.
+func WithEpsilon(e float64) Option { return func(d *DB) { d.epsilon = e } }
 
 // WithPeakFraction sets how far peak regions grow around their maximum (default 0.5).
 func WithPeakFraction(f float64) Option { return func(d *DB) { d.peakFraction = f } }
@@ -59,6 +68,7 @@ func New(passes []pass.Pass, opts ...Option) *DB {
 		passes:       passes,
 		norm:         heat.MinMax{},
 		recallK:      50,
+		epsilon:      0.01,
 		peakFraction: 0.5,
 	}
 	for _, o := range opts {
@@ -77,16 +87,6 @@ func (d *DB) SetCalibration(c Calibration) {
 	d.normMu.Lock()
 	d.passNorm = m // atomic swap: never mutate the live map in place
 	d.normMu.Unlock()
-}
-
-func (d *DB) normalizerFor(pass string) heat.Normalizer {
-	d.normMu.RLock()
-	n, ok := d.passNorm[pass]
-	d.normMu.RUnlock()
-	if ok {
-		return n
-	}
-	return d.norm
 }
 
 // Ingest runs every pass over the documents.
@@ -142,33 +142,107 @@ func (d *DB) Search(ctx context.Context, q core.Query, limit int) ([]core.Result
 // gather runs every pass, normalizes its candidates per pass, and turns them
 // into weighted heatmap deposits. It is the single source of truth shared by
 // Search (which discards the per-pass detail) and Explain (which surfaces it).
+//
+// A calibrated pass contributes every candidate whose contribution is at
+// least epsilon (recallCalibrated). An uncalibrated pass falls back to the top
+// recallK, since its per-query min-max scores have no fixed floor to cut at.
 func (d *DB) gather(ctx context.Context, q core.Query) ([]heat.Deposit, []PassExplain, error) {
+	// One calibration for the whole search: a background recalibration can
+	// swap it mid-query, and the recall cutoff must judge every page against
+	// the same scale.
+	d.normMu.RLock()
+	calib := d.passNorm
+	d.normMu.RUnlock()
+
 	var deposits []heat.Deposit
 	ex := make([]PassExplain, 0, len(d.passes))
 	for _, p := range d.passes {
-		cands, err := p.Deposits(ctx, q, d.recallK)
-		if err != nil {
-			return nil, nil, fmt.Errorf("deposits %s: %w", p.Name(), err)
-		}
 		w := p.Weight()
 		pe := PassExplain{Pass: p.Name(), Weight: w}
-		if len(cands) > 0 {
-			raw := make([]float64, len(cands))
-			for i, c := range cands {
-				raw[i] = float64(c.Score)
+		var cands []core.Candidate
+		var norm []float64
+		if n, ok := calib[p.Name()]; ok {
+			var err error
+			cands, norm, err = d.recallCalibrated(ctx, p, q, n, w)
+			if err != nil {
+				return nil, nil, fmt.Errorf("recall %s: %w", p.Name(), err)
 			}
-			norm := d.normalizerFor(p.Name()).Normalize(raw)
-			for i, c := range cands {
-				contrib := w * norm[i]
-				deposits = append(deposits, heat.Deposit{DocID: c.DocID, Span: c.Span, Weight: contrib})
-				pe.Cands = append(pe.Cands, ExplainCand{
-					DocID: c.DocID, Span: c.Span, Raw: raw[i], Norm: norm[i], Contribution: contrib,
-				})
+		} else {
+			var err error
+			cands, err = p.Deposits(ctx, q, d.recallK)
+			if err != nil {
+				return nil, nil, fmt.Errorf("deposits %s: %w", p.Name(), err)
 			}
+			norm = d.norm.Normalize(rawScores(cands))
+		}
+		for i, c := range cands {
+			contrib := w * norm[i]
+			deposits = append(deposits, heat.Deposit{DocID: c.DocID, Span: c.Span, Weight: contrib})
+			pe.Cands = append(pe.Cands, ExplainCand{
+				DocID: c.DocID, Span: c.Span, Raw: float64(c.Score), Norm: norm[i], Contribution: contrib,
+			})
 		}
 		ex = append(ex, pe)
 	}
 	return deposits, ex, nil
+}
+
+// recallCalibrated returns p's candidates whose contribution (weight times
+// calibrated score) is at least epsilon. The calibrated score is monotonic in
+// the raw score, so the cutoff is a raw-score floor, which the pass hands to
+// the store: one query per pass, however many candidates qualify. The exact
+// contribution test is re-applied here, so the floor only has to be no higher
+// than the true cutoff. Epsilon 0 reads every candidate. Overlap between a
+// pass's chunks is deliberately ignored.
+func (d *DB) recallCalibrated(ctx context.Context, p pass.Pass, q core.Query, n heat.Normalizer, w float64) ([]core.Candidate, []float64, error) {
+	floor := store.NoFloor
+	if d.epsilon > 0 {
+		f, ok := rawFloor(n, d.epsilon, w)
+		if !ok {
+			return nil, nil, nil // nothing in this pass can reach epsilon
+		}
+		floor = f
+	}
+	all, err := p.DepositsAbove(ctx, q, floor)
+	if err != nil {
+		return nil, nil, err
+	}
+	norm := n.Normalize(rawScores(all))
+	cands := all[:0]
+	kept := norm[:0]
+	for i, c := range all {
+		if w*norm[i] >= d.epsilon {
+			cands = append(cands, c)
+			kept = append(kept, norm[i])
+		}
+	}
+	return cands, kept, nil
+}
+
+// rawFloor inverts a calibrated normalizer: the lowest raw score whose
+// contribution w*norm can reach eps. ok is false when no raw score can (the
+// weight is too small, or the calibration is degenerate). The floor is nudged
+// down slightly so float32 rounding in the store can't drop a candidate that
+// passes the exact test.
+func rawFloor(n heat.Normalizer, eps, w float64) (float32, bool) {
+	a, ok := n.(heat.Affine)
+	if !ok {
+		return store.NoFloor, true // unknown shape: read everything, filter after
+	}
+	need := eps / w
+	if w <= 0 || need > 1 || a.Hi <= a.Lo {
+		return 0, false
+	}
+	raw := a.Lo + need*(a.Hi-a.Lo)
+	return float32(raw - 1e-6*(math.Abs(raw)+1)), true
+}
+
+func rawScores(cands []core.Candidate) []float64 {
+	raw := make([]float64, len(cands))
+	for i, c := range cands {
+		raw[i] = float64(c.Score)
+	}
+	return raw
 }
 
 // fuse accumulates deposits into per-document peaks and returns the top results.
@@ -187,6 +261,60 @@ func (d *DB) fuse(deposits []heat.Deposit, limit int) []core.Result {
 		results = results[:limit]
 	}
 	return results
+}
+
+// DocResult is a document-level search hit: every heatmap peak the query
+// raised in one document, scored by its best peak.
+type DocResult struct {
+	DocID string
+	Score float32 // the best peak's score
+	// Peaks are all of the document's peaks, best first (Peaks[0].Score ==
+	// Score). Callers apply their own relevance gate to these.
+	Peaks []core.Result
+	// PassHits counts, per pass name, the recalled candidates in this
+	// document that contributed weight (> 0) to the heatmap.
+	PassHits map[string]int
+}
+
+// SearchDocs runs the same recall and fusion as Search, then returns one
+// result per document, ranked by each document's best peak, instead of
+// ranking peaks globally. A document with many strong spans therefore fills
+// one slot rather than crowding every other document out of the results.
+func (d *DB) SearchDocs(ctx context.Context, q core.Query, limit int) ([]DocResult, error) {
+	deposits, ex, err := d.gather(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	byDoc := map[string]*DocResult{}
+	for _, r := range d.fuse(deposits, 0) { // all peaks, best first
+		dr := byDoc[r.DocID]
+		if dr == nil {
+			dr = &DocResult{DocID: r.DocID, Score: r.Score, PassHits: map[string]int{}}
+			byDoc[r.DocID] = dr
+		}
+		dr.Peaks = append(dr.Peaks, r)
+	}
+	for _, pe := range ex {
+		for _, c := range pe.Cands {
+			if dr := byDoc[c.DocID]; dr != nil && c.Contribution > 0 {
+				dr.PassHits[pe.Pass]++
+			}
+		}
+	}
+	out := make([]DocResult, 0, len(byDoc))
+	for _, dr := range byDoc {
+		out = append(out, *dr)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].DocID < out[j].DocID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // PassExplain is one pass's contribution to a query: its weight and the

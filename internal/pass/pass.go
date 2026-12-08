@@ -28,6 +28,10 @@ type Pass interface {
 	Stamps(ctx context.Context) (map[string]store.DocStamp, error)
 	// Deposits returns this pass's scored intervals for a query (up to k).
 	Deposits(ctx context.Context, q core.Query, k int) ([]core.Candidate, error)
+	// DepositsAbove returns every candidate for q scoring at least floor, best
+	// first, for a caller that reads until scores stop mattering rather than to
+	// a fixed depth. floor is in Candidate.Score units (store.NoFloor: all).
+	DepositsAbove(ctx context.Context, q core.Query, floor float32) ([]core.Candidate, error)
 }
 
 type options struct {
@@ -107,11 +111,19 @@ func (p *SingleVectorPass) Ingest(ctx context.Context, docs []core.Document) err
 }
 
 func (p *SingleVectorPass) Deposits(ctx context.Context, q core.Query, k int) ([]core.Candidate, error) {
+	return p.search(ctx, q, k, store.NoFloor)
+}
+
+func (p *SingleVectorPass) DepositsAbove(ctx context.Context, q core.Query, floor float32) ([]core.Candidate, error) {
+	return p.search(ctx, q, 0, floor)
+}
+
+func (p *SingleVectorPass) search(ctx context.Context, q core.Query, k int, floor float32) ([]core.Candidate, error) {
 	vec, err := p.enc.EncodeQuery(ctx, q.Text)
 	if err != nil {
 		return nil, err
 	}
-	hits, err := p.pool.SearchSingle(ctx, vec, k, q.Filters)
+	hits, err := p.pool.SearchSingle(ctx, vec, k, floor, q.Filters)
 	if err != nil {
 		return nil, err
 	}
@@ -182,11 +194,15 @@ func (p *PerTokenPass) Ingest(ctx context.Context, docs []core.Document) error {
 }
 
 func (p *PerTokenPass) Deposits(ctx context.Context, q core.Query, k int) ([]core.Candidate, error) {
+	return p.search(ctx, q, k, store.NoFloor)
+}
+
+func (p *PerTokenPass) DepositsAbove(ctx context.Context, q core.Query, floor float32) ([]core.Candidate, error) {
+	return p.search(ctx, q, 0, floor)
+}
+
+func (p *PerTokenPass) search(ctx context.Context, q core.Query, k int, floor float32) ([]core.Candidate, error) {
 	qt, err := p.enc.EncodeQuery(ctx, q.Text)
-	if err != nil {
-		return nil, err
-	}
-	hits, err := p.pool.SearchMulti(ctx, qt, k, q.Filters)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +214,15 @@ func (p *PerTokenPass) Deposits(ctx context.Context, q core.Query, k int) ([]cor
 	norm := float32(1)
 	if n := len(qt.Vecs); n > 0 {
 		norm = float32(n)
+	}
+	// floor is in normalized units; the pool scores raw sums.
+	poolFloor := store.NoFloor
+	if floor > store.NoFloor {
+		poolFloor = floor * norm
+	}
+	hits, err := p.pool.SearchMulti(ctx, qt, k, poolFloor, q.Filters)
+	if err != nil {
+		return nil, err
 	}
 	out := make([]core.Candidate, 0, len(hits))
 	for _, h := range hits {

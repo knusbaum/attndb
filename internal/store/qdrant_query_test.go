@@ -84,10 +84,10 @@ func newQueryTestPool(t *testing.T, s *queryServer) *Qdrant {
 func queryKinds() map[string]func(*Qdrant, context.Context) ([]Scored, error) {
 	return map[string]func(*Qdrant, context.Context) ([]Scored, error){
 		"single": func(q *Qdrant, ctx context.Context) ([]Scored, error) {
-			return q.SearchSingle(ctx, []float32{1, 0}, 10, nil)
+			return q.SearchSingle(ctx, []float32{1, 0}, 10, NoFloor, nil)
 		},
 		"multi": func(q *Qdrant, ctx context.Context) ([]Scored, error) {
-			return q.SearchMulti(ctx, core.TokenVecs{Vecs: [][]float32{{1, 0}, {0, 1}}}, 10, nil)
+			return q.SearchMulti(ctx, core.TokenVecs{Vecs: [][]float32{{1, 0}, {0, 1}}}, 10, NoFloor, nil)
 		},
 	}
 }

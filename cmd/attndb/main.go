@@ -84,8 +84,8 @@ type common struct {
 	store, qaddr, encoder, provider, model, docs, calib, ns *string
 	dim                                                     *int
 	// retrieval tuning knobs (exposed for measurement/A-B; see buildDB)
-	recallK                 *int
-	peak, wTok, wPara, wDoc *float64
+	recallK                          *int
+	epsilon, peak, wTok, wPara, wDoc *float64
 }
 
 func registerCommon(fs *flag.FlagSet) *common {
@@ -99,7 +99,8 @@ func registerCommon(fs *flag.FlagSet) *common {
 		calib:    fs.String("calib", ".attndb-calibration.json", "calibration file (written by ingest, read by search)"),
 		ns:       fs.String("ns", "", "collection namespace: isolates this index from others in the same store (empty = default shared collections)"),
 		dim:      fs.Int("dim", 64, "stub embedding dimension"),
-		recallK:  fs.Int("recallK", 50, "candidates each pass contributes before fusion"),
+		recallK:  fs.Int("recallK", 50, "candidates an uncalibrated pass contributes before fusion (calibrated passes use -epsilon)"),
+		epsilon:  fs.Float64("epsilon", 0.01, "recall cutoff for calibrated passes: recall every candidate whose weighted calibrated score is at least this (0 = every candidate)"),
 		peak:     fs.Float64("peak", 0.5, "peak-region growth fraction (heat accumulation)"),
 		wTok:     fs.Float64("w-tok", 1, "weight of the per-token (ColBERT) pass"),
 		wPara:    fs.Float64("w-para", 1, "weight of the paragraph single-vector pass"),
@@ -117,7 +118,7 @@ func (c *common) database() (*db.DB, error) {
 		return nil, err
 	}
 	return buildDB(multi, single, *c.encoder, *c.ns, mk, tuning{
-		recallK: *c.recallK, peak: *c.peak,
+		recallK: *c.recallK, epsilon: *c.epsilon, peak: *c.peak,
 		wTok: *c.wTok, wPara: *c.wPara, wDoc: *c.wDoc,
 	})
 }
@@ -170,6 +171,7 @@ func runSearch(args []string) error {
 	minScore := fs.Float64("min", 0, "drop results below this score (relevance gate; needs calibration)")
 	filterFlag := fs.String("filter", "", "payload equality filter key=value")
 	explain := fs.Bool("explain", false, "print each pass's recalled candidates and scores")
+	byDoc := fs.Bool("by-doc", false, "one result per document, ranked by its best peak (what the search_docs tool returns)")
 	fs.Parse(args)
 	query := strings.Join(fs.Args(), " ")
 	if query == "" {
@@ -199,6 +201,14 @@ func runSearch(args []string) error {
 			return err
 		}
 		printExplain(query, exp)
+		return nil
+	}
+	if *byDoc {
+		docs, err := database.SearchDocs(context.Background(), buildQuery(query, *filterFlag), *k)
+		if err != nil {
+			return err
+		}
+		printDocResults(query, docs, *minScore)
 		return nil
 	}
 	results, err := database.Search(context.Background(), buildQuery(query, *filterFlag), *k)
@@ -295,6 +305,7 @@ func encoders(kind string, dim int, modelDir, provider string) (core.MultiVector
 // tuning carries the retrieval knobs exposed on the CLI for measurement/A-B.
 type tuning struct {
 	recallK           int
+	epsilon           float64
 	peak              float64
 	wTok, wPara, wDoc float64
 }
@@ -341,7 +352,7 @@ func assembleDB(multi core.MultiVectorEncoder, single core.SingleVectorEncoder, 
 		// localized peaks from the token/paragraph passes.
 		pass.NewSingleVectorPass("doc", chunk.WholeDoc(), single, p.doc, pass.WithWeight(t.wDoc)),
 	}
-	return db.New(passes, db.WithRecallK(t.recallK), db.WithPeakFraction(t.peak))
+	return db.New(passes, db.WithRecallK(t.recallK), db.WithEpsilon(t.epsilon), db.WithPeakFraction(t.peak))
 }
 
 func buildDB(multi core.MultiVectorEncoder, single core.SingleVectorEncoder, encKind, ns string, mk func(string) (store.Pool, error), t tuning) (*db.DB, error) {
@@ -503,6 +514,34 @@ func printResults(query string, results []core.Result, text map[string]string) {
 	for i, r := range results {
 		fmt.Printf("\n%d. [%.4f] %s  bytes %d–%d\n   %s\n",
 			i+1, r.Score, r.DocID, r.Span.Start, r.Span.End, snippet(text[r.DocID], r.Span))
+	}
+}
+
+// printDocResults prints SearchDocs output: per document, its best score, how
+// many spans contributed (by pass), and its peaks.
+func printDocResults(query string, docs []db.DocResult, min float64) {
+	fmt.Printf("query: %q\n", query)
+	n := 0
+	for _, d := range docs {
+		if float64(d.Score) < min {
+			break
+		}
+		n++
+		spans := 0
+		passes := make([]string, 0, len(d.PassHits))
+		for name, c := range d.PassHits {
+			spans += c
+			passes = append(passes, fmt.Sprintf("%s=%d", name, c))
+		}
+		sort.Strings(passes)
+		peaks := make([]string, 0, len(d.Peaks))
+		for _, pk := range d.Peaks {
+			peaks = append(peaks, fmt.Sprintf("%d-%d:%.4f", pk.Span.Start, pk.Span.End, pk.Score))
+		}
+		fmt.Printf("%d. [%.4f] %s  (%d spans: %s)\n   peaks %s\n", n, d.Score, d.DocID, spans, strings.Join(passes, " "), strings.Join(peaks, " "))
+	}
+	if n == 0 {
+		fmt.Println("no confident match")
 	}
 }
 

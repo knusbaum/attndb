@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"math"
 
 	"github.com/kjn/attndb/internal/core"
 )
@@ -34,6 +35,9 @@ type DocStamp struct {
 	SHA   string
 }
 
+// NoFloor is the minScore that admits every record.
+var NoFloor = float32(math.Inf(-1))
+
 // Pool is a collection of records supporting ANN (single-vector) and MaxSim
 // (multivector) search. Searches take equality filters over payload fields
 // (e.g. {"status": "approved"}); each backend translates them natively (a
@@ -50,8 +54,12 @@ type Pool interface {
 	// pool's payloads. On a one-point-per-doc pool (the whole-doc pass) it is the
 	// index-of-record the reconciler diffs the filesystem against.
 	Stamps(ctx context.Context) (map[string]DocStamp, error)
-	// SearchSingle returns the top-k records by cosine similarity to vec.
-	SearchSingle(ctx context.Context, vec []float32, k int, filters map[string]any) ([]Scored, error)
-	// SearchMulti returns the top-k records by MaxSim to the query token vectors.
-	SearchMulti(ctx context.Context, q core.TokenVecs, k int, filters map[string]any) ([]Scored, error)
+	// SearchSingle returns records by cosine similarity to vec, best first:
+	// at most k (k <= 0: no cap), and none scoring below minScore (NoFloor: no
+	// floor). Whether a record scoring exactly minScore is returned is
+	// backend-specific, so a caller that needs it should pass a slightly
+	// lower floor.
+	SearchSingle(ctx context.Context, vec []float32, k int, minScore float32, filters map[string]any) ([]Scored, error)
+	// SearchMulti is SearchSingle for MaxSim against the query token vectors.
+	SearchMulti(ctx context.Context, q core.TokenVecs, k int, minScore float32, filters map[string]any) ([]Scored, error)
 }

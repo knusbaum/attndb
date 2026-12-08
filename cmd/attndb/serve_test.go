@@ -444,6 +444,7 @@ func TestToolRegistration(t *testing.T) {
 		}
 	}()
 	mcp.AddTool(server, &mcp.Tool{Name: "search_vault", Description: "d"}, svc.search)
+	mcp.AddTool(server, &mcp.Tool{Name: "search_docs", Description: "d"}, svc.searchDocs)
 	mcp.AddTool(server, &mcp.Tool{Name: "list_docs", Description: "d"}, svc.listDocs)
 	mcp.AddTool(server, &mcp.Tool{Name: "read_doc", Description: "d"}, svc.readDoc)
 	mcp.AddTool(server, &mcp.Tool{Name: "write_doc", Description: "d"}, svc.writeDoc)

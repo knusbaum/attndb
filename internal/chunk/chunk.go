@@ -177,6 +177,21 @@ func splitBlankLines(text string) []core.Span {
 	return spans
 }
 
+// HeadingPathAt returns the Markdown heading path (outermost first) of the
+// section containing byte offset off in text: the same path BySection tags
+// chunks with. An offset on a heading line itself belongs to that heading's
+// section. It returns nil before the first heading.
+func HeadingPathAt(text string, off int) []string {
+	for _, sec := range parseSections(text) {
+		// Section bodies are disjoint and in order; a heading line sits in
+		// the gap just before its section's body.
+		if off < sec.span.End {
+			return sec.path
+		}
+	}
+	return nil
+}
+
 type section struct {
 	span core.Span
 	path []string

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"sync"
 
 	"github.com/kjn/attndb/internal/core"
@@ -187,38 +188,35 @@ func (q *Qdrant) Stamps(ctx context.Context) (map[string]DocStamp, error) {
 	return out, nil
 }
 
-func (q *Qdrant) SearchSingle(ctx context.Context, vec []float32, k int, filters map[string]any) ([]Scored, error) {
-	return q.query(ctx, qdrant.NewQueryDense(vec), k, filters)
+func (q *Qdrant) SearchSingle(ctx context.Context, vec []float32, k int, minScore float32, filters map[string]any) ([]Scored, error) {
+	return q.query(ctx, qdrant.NewQueryDense(vec), k, minScore, filters)
 }
 
-func (q *Qdrant) SearchMulti(ctx context.Context, qv core.TokenVecs, k int, filters map[string]any) ([]Scored, error) {
-	return q.query(ctx, qdrant.NewQueryMulti(qv.Vecs), k, filters)
+func (q *Qdrant) SearchMulti(ctx context.Context, qv core.TokenVecs, k int, minScore float32, filters map[string]any) ([]Scored, error) {
+	return q.query(ctx, qdrant.NewQueryMulti(qv.Vecs), k, minScore, filters)
 }
 
-func (q *Qdrant) query(ctx context.Context, query *qdrant.Query, k int, filters map[string]any) ([]Scored, error) {
-	limit := uint64(k)
-	points, err := q.client.Query(ctx, &qdrant.QueryPoints{
+func (q *Qdrant) query(ctx context.Context, query *qdrant.Query, k int, minScore float32, filters map[string]any) ([]Scored, error) {
+	// Qdrant always applies a limit, so "no cap" is the largest one it takes.
+	// Measured against a live Qdrant 1.18: as cheap as a limit near the
+	// collection size, and cheaper than counting the collection first.
+	limit := uint64(math.MaxUint32)
+	if k > 0 {
+		limit = uint64(k)
+	}
+	req := &qdrant.QueryPoints{
 		CollectionName: q.name,
 		Query:          query,
 		Limit:          &limit,
 		Filter:         toFilter(filters),
 		WithPayload:    qdrant.NewWithPayload(true),
-	})
+	}
+	if minScore > NoFloor {
+		req.ScoreThreshold = &minScore
+	}
+	points, err := q.client.Query(ctx, req)
 	if err != nil {
-		// Collections are created only on first ingest; a fresh, empty vault
-		// therefore has nothing to query yet. Confirm absence rather than
-		// swallowing every NotFound (which can refer to other resources).
-		// Do not cache absence: a later ingest may create the collection.
-		if status.Code(err) == codes.NotFound {
-			exists, existsErr := q.client.CollectionExists(ctx, q.name)
-			if existsErr != nil {
-				return nil, fmt.Errorf("qdrant exists %s after query NotFound: %w", q.name, existsErr)
-			}
-			if !exists {
-				return []Scored{}, nil
-			}
-		}
-		return nil, fmt.Errorf("qdrant query %s: %w", q.name, err)
+		return q.queryErr(ctx, err)
 	}
 	out := make([]Scored, 0, len(points))
 	for _, p := range points {
@@ -235,6 +233,24 @@ func (q *Qdrant) query(ctx context.Context, query *qdrant.Query, k int, filters 
 		})
 	}
 	return out, nil
+}
+
+// queryErr handles a failed query. Collections are created only on
+// first ingest; a fresh, empty vault therefore has nothing to query yet.
+// Confirm absence rather than swallowing every NotFound (which can refer to
+// other resources). Do not cache absence: a later ingest may create the
+// collection.
+func (q *Qdrant) queryErr(ctx context.Context, err error) ([]Scored, error) {
+	if status.Code(err) == codes.NotFound {
+		exists, existsErr := q.client.CollectionExists(ctx, q.name)
+		if existsErr != nil {
+			return nil, fmt.Errorf("qdrant exists %s after query NotFound: %w", q.name, existsErr)
+		}
+		if !exists {
+			return []Scored{}, nil
+		}
+	}
+	return nil, fmt.Errorf("qdrant query %s: %w", q.name, err)
 }
 
 // toFilter translates equality filters into a Qdrant must-match filter.

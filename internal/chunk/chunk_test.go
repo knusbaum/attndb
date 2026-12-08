@@ -1,6 +1,7 @@
 package chunk
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/kjn/attndb/internal/core"
@@ -86,4 +87,25 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestHeadingPathAt(t *testing.T) {
+	text := "preamble\n# Title\n\n## Alpha\n\nbody of alpha\n\n### Deep\n\ndeep body\n\n## Beta\n\nbody of beta\n"
+	at := func(sub string) int { return strings.Index(text, sub) }
+	cases := []struct {
+		off  int
+		want string
+	}{
+		{at("preamble"), ""},
+		{at("# Title"), "Title"},
+		{at("body of alpha"), "Title > Alpha"},
+		{at("### Deep"), "Title > Alpha > Deep"}, // a heading line belongs to its own section
+		{at("deep body"), "Title > Alpha > Deep"},
+		{at("body of beta"), "Title > Beta"},
+	}
+	for _, c := range cases {
+		if got := strings.Join(HeadingPathAt(text, c.off), " > "); got != c.want {
+			t.Errorf("HeadingPathAt(%d) = %q, want %q", c.off, got, c.want)
+		}
+	}
 }

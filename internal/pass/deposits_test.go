@@ -35,10 +35,10 @@ func (fakePool) Delete(context.Context, string) error         { return nil }
 func (fakePool) Stamps(context.Context) (map[string]store.DocStamp, error) {
 	return nil, nil
 }
-func (fakePool) SearchSingle(context.Context, []float32, int, map[string]any) ([]store.Scored, error) {
+func (fakePool) SearchSingle(context.Context, []float32, int, float32, map[string]any) ([]store.Scored, error) {
 	return nil, nil
 }
-func (p fakePool) SearchMulti(context.Context, core.TokenVecs, int, map[string]any) ([]store.Scored, error) {
+func (p fakePool) SearchMulti(context.Context, core.TokenVecs, int, float32, map[string]any) ([]store.Scored, error) {
 	return []store.Scored{{
 		Rec:   store.Record{DocID: "d", Span: core.Span{Start: 0, End: 10}},
 		Score: p.score,
@@ -93,5 +93,71 @@ func TestPassWeightPlumbing(t *testing.T) {
 	def := NewSingleVectorPass("para", chunk.ByParagraph(), nil, nil)
 	if def.Weight() != 1 {
 		t.Errorf("default weight = %v, want 1", def.Weight())
+	}
+}
+
+// floorPool records the floor and cap it was searched with and returns
+// nothing; enough to check what a pass asks the store for.
+type floorPool struct {
+	fakePool
+	k     *int
+	floor *float32
+}
+
+func (p floorPool) SearchSingle(_ context.Context, _ []float32, k int, floor float32, _ map[string]any) ([]store.Scored, error) {
+	*p.k, *p.floor = k, floor
+	return nil, nil
+}
+func (p floorPool) SearchMulti(_ context.Context, _ core.TokenVecs, k int, floor float32, _ map[string]any) ([]store.Scored, error) {
+	*p.k, *p.floor = k, floor
+	return nil, nil
+}
+
+type fakeSingle struct{}
+
+func (fakeSingle) Dim() int { return 1 }
+func (fakeSingle) EncodeDocs(_ context.Context, texts []string) ([][]float32, error) {
+	return make([][]float32, len(texts)), nil
+}
+func (fakeSingle) EncodeQuery(context.Context, string) ([]float32, error) { return []float32{1}, nil }
+
+// TestDepositsAboveFloor checks what each pass asks the store for: no cap, the
+// floor as given for a single-vector pass, and for a per-token pass the floor
+// scaled back up by the query token count (the pool scores raw MaxSim sums,
+// candidates carry the per-token mean).
+func TestDepositsAboveFloor(t *testing.T) {
+	var k int
+	var floor float32
+	pool := floorPool{k: &k, floor: &floor}
+	ctx := context.Background()
+
+	sv := NewSingleVectorPass("p", chunk.WholeDoc(), fakeSingle{}, pool)
+	if _, err := sv.DepositsAbove(ctx, core.Query{Text: "q"}, 0.6); err != nil {
+		t.Fatal(err)
+	}
+	if k != 0 || floor != 0.6 {
+		t.Errorf("single-vector: k=%d floor=%v, want k=0 floor=0.6", k, floor)
+	}
+
+	pt := NewPerTokenPass("tok", chunk.WholeDoc(), fakeMulti{nQueryTokens: 4}, pool)
+	if _, err := pt.DepositsAbove(ctx, core.Query{Text: "q"}, 0.9); err != nil {
+		t.Fatal(err)
+	}
+	if k != 0 || floor != 0.9*4 {
+		t.Errorf("per-token: k=%d floor=%v, want k=0 floor=%v", k, floor, float32(0.9*4))
+	}
+
+	if _, err := pt.DepositsAbove(ctx, core.Query{Text: "q"}, store.NoFloor); err != nil {
+		t.Fatal(err)
+	}
+	if floor != store.NoFloor {
+		t.Errorf("per-token NoFloor scaled to %v, want NoFloor", floor)
+	}
+
+	if _, err := pt.Deposits(ctx, core.Query{Text: "q"}, 7); err != nil {
+		t.Fatal(err)
+	}
+	if k != 7 || floor != store.NoFloor {
+		t.Errorf("Deposits: k=%d floor=%v, want k=7 and no floor", k, floor)
 	}
 }

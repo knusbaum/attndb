@@ -25,6 +25,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kjn/attndb/internal/chunk"
 	"github.com/kjn/attndb/internal/core"
 	"github.com/kjn/attndb/internal/corpus"
 	"github.com/kjn/attndb/internal/db"
@@ -97,7 +98,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	t := tuning{recallK: *c.recallK, peak: *c.peak, wTok: *c.wTok, wPara: *c.wPara, wDoc: *c.wDoc}
+	t := tuning{recallK: *c.recallK, epsilon: *c.epsilon, peak: *c.peak, wTok: *c.wTok, wPara: *c.wPara, wDoc: *c.wDoc}
 	database := assembleDB(multi, querySingle, pools, t)
 
 	if calib, err := loadCalibration(*c.calib, *c.encoder); err != nil {
@@ -179,6 +180,20 @@ func runServe(args []string) error {
 			"you found nothing relevant rather than dressing up a weak hit. Use a small k (3–5) for focused " +
 			"questions; larger only when surveying. Always cite the path and line so the user can verify.",
 	}, svc.search)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "search_docs",
+		Description: "Find which documents in the user's vault cover a topic: like search_vault, but returns " +
+			"one result per document instead of per matching passage, so a single long note can't fill every " +
+			"slot. Use it to survey (\"what do I have on X?\", \"where did we work on Y?\") before reading, " +
+			"and search_vault to pinpoint a passage. Each document comes with its best-match score " +
+			"(calibrated, same scale as search_vault), last-modified time, how many of its spans matched, " +
+			"broken down by retrieval pass " +
+			"(tok-section = token-level, para = paragraph, doc = whole document: matches only at the doc level " +
+			"mean topically related, not discussed), and its top 3 matches with line ranges, section heading " +
+			"and snippet. Ranking is by relevance, not date: for \"latest\" questions, compare the modified " +
+			"times or use list_docs. Read a document with read_doc at a match's start line. A low top score " +
+			"means no confident match.",
+	}, svc.searchDocs)
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "list_docs",
 		Description: "List documents in the user's vault, optionally filtered by a glob `pattern` matched " +
@@ -467,6 +482,117 @@ func (s *vaultService) search(ctx context.Context, _ *mcp.CallToolRequest, in se
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, searchOutput{Hits: hits}, nil
 }
 
+// --- search_docs tool ---
+
+type searchDocsInput struct {
+	Query string  `json:"query" jsonschema:"the natural-language search query"`
+	K     int     `json:"k,omitempty" jsonschema:"maximum number of documents (default 5)"`
+	Min   float64 `json:"min,omitempty" jsonschema:"drop documents whose best match scores below this calibrated threshold; omit to use the server default"`
+}
+
+type docMatch struct {
+	StartLine int     `json:"start_line" jsonschema:"1-based first line of the match"`
+	EndLine   int     `json:"end_line" jsonschema:"1-based last line of the match"`
+	Score     float64 `json:"score" jsonschema:"calibrated relevance score of this match"`
+	Heading   string  `json:"heading,omitempty" jsonschema:"Markdown heading path of the section the match is in, outermost first, joined by ' > '"`
+	Snippet   string  `json:"snippet" jsonschema:"text of the match"`
+}
+
+type docHit struct {
+	Path     string         `json:"path" jsonschema:"absolute vault path of the document"`
+	Modified string         `json:"modified,omitempty" jsonschema:"last modified time, RFC3339"`
+	Score    float64        `json:"score" jsonschema:"the document's best match score (calibrated)"`
+	Matches  int            `json:"matches" jsonschema:"number of spans in this document that contributed to its score (the sum of pass_hits)"`
+	PassHits map[string]int `json:"pass_hits" jsonschema:"per retrieval pass (tok-section = token-level within sections, para = paragraph, doc = whole document), how many of the document's spans contributed"`
+	Top      []docMatch     `json:"top" jsonschema:"the best matches in this document, best first (at most 3)"`
+}
+
+type searchDocsOutput struct {
+	Docs []docHit `json:"docs" jsonschema:"one entry per matching document, ranked by best match"`
+}
+
+// searchDocsTop is how many matches search_docs shows per document.
+const searchDocsTop = 3
+
+func (s *vaultService) searchDocs(ctx context.Context, _ *mcp.CallToolRequest, in searchDocsInput) (*mcp.CallToolResult, searchDocsOutput, error) {
+	k := in.K
+	if k <= 0 {
+		k = 5
+	}
+	min := in.Min
+	if min == 0 {
+		min = s.defMin
+	}
+	results, err := s.db.SearchDocs(ctx, core.Query{Text: in.Query}, k)
+	if err != nil {
+		return nil, searchDocsOutput{}, err
+	}
+
+	hits := make([]docHit, 0, len(results))
+	var b strings.Builder
+	for _, r := range results {
+		if min > 0 && float64(r.Score) < min {
+			break // ranked by best match: everything after is below the gate too
+		}
+		h := docHit{
+			Path:     "/" + filepath.ToSlash(r.DocID),
+			Score:    float64(r.Score),
+			PassHits: r.PassHits,
+		}
+		if info, err := s.rootFS.Stat(r.DocID); err == nil {
+			h.Modified = info.ModTime().UTC().Format(time.RFC3339)
+		}
+		raw, err := s.rootFS.ReadFile(r.DocID)
+		text := ""
+		if err == nil {
+			text = string(raw)
+		}
+		for _, c := range r.PassHits {
+			h.Matches += c
+		}
+		for _, pk := range r.Peaks {
+			if len(h.Top) == searchDocsTop {
+				break
+			}
+			sn, startLine, endLine := previewIn(text, pk.Span)
+			h.Top = append(h.Top, docMatch{
+				StartLine: startLine, EndLine: endLine, Score: float64(pk.Score),
+				Heading: strings.Join(chunk.HeadingPathAt(text, clampSpan(pk.Span, len(text)).Start), " > "),
+				Snippet: sn,
+			})
+		}
+		hits = append(hits, h)
+		writeDocHit(&b, len(hits), h)
+	}
+	text := b.String()
+	if text == "" {
+		text = "no confident match"
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, searchDocsOutput{Docs: hits}, nil
+}
+
+// writeDocHit renders one search_docs result for the text content block.
+func writeDocHit(b *strings.Builder, n int, h docHit) {
+	passes := make([]string, 0, len(h.PassHits))
+	for name, c := range h.PassHits {
+		passes = append(passes, fmt.Sprintf("%s %d", name, c))
+	}
+	sort.Strings(passes)
+	mod := h.Modified
+	if mod == "" {
+		mod = "unknown"
+	}
+	fmt.Fprintf(b, "%d. [%.3f] %s  (modified %s; %d matching spans: %s)\n",
+		n, h.Score, h.Path, mod, h.Matches, strings.Join(passes, ", "))
+	for _, m := range h.Top {
+		head := ""
+		if m.Heading != "" {
+			head = m.Heading + ": "
+		}
+		fmt.Fprintf(b, "   L%d-%d [%.3f] %s%s\n", m.StartLine, m.EndLine, m.Score, head, m.Snippet)
+	}
+}
+
 // spanPreview reads the matched span fresh from disk and returns the snippet
 // plus the 1-based line range it falls on. Reading current content (rather than
 // storing it) keeps the preview and a follow-up read_doc on the same live-disk
@@ -478,15 +604,25 @@ func (s *vaultService) spanPreview(docID string, span core.Span) (snip string, s
 	if err != nil {
 		return "", 0, 0
 	}
-	text := string(b)
-	sp := span
-	if sp.End > len(text) {
-		sp.End = len(text)
+	return previewIn(string(b), span)
+}
+
+// previewIn is spanPreview over already-read document text.
+func previewIn(text string, span core.Span) (snip string, startLine, endLine int) {
+	sp := clampSpan(span, len(text))
+	return snippet(text, sp), lineOf(text, sp.Start), lineOf(text, sp.End)
+}
+
+// clampSpan bounds a stored span to the current document length (the file may
+// have shrunk since it was indexed).
+func clampSpan(sp core.Span, n int) core.Span {
+	if sp.End > n {
+		sp.End = n
 	}
 	if sp.Start > sp.End {
 		sp.Start = sp.End
 	}
-	return snippet(text, sp), lineOf(text, sp.Start), lineOf(text, sp.End)
+	return sp
 }
 
 // lineOf returns the 1-based line number that byte offset off falls on.

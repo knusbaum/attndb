@@ -71,8 +71,8 @@ func (m *Memory) Stamps(_ context.Context) (map[string]DocStamp, error) {
 	return out, nil
 }
 
-func (m *Memory) SearchSingle(_ context.Context, vec []float32, k int, filters map[string]any) ([]Scored, error) {
-	return m.topK(k, func(r Record) (float32, bool) {
+func (m *Memory) SearchSingle(_ context.Context, vec []float32, k int, minScore float32, filters map[string]any) ([]Scored, error) {
+	return m.topK(k, minScore, func(r Record) (float32, bool) {
 		if r.Vector == nil {
 			return 0, false
 		}
@@ -80,8 +80,8 @@ func (m *Memory) SearchSingle(_ context.Context, vec []float32, k int, filters m
 	}, filters), nil
 }
 
-func (m *Memory) SearchMulti(_ context.Context, q core.TokenVecs, k int, filters map[string]any) ([]Scored, error) {
-	return m.topK(k, func(r Record) (float32, bool) {
+func (m *Memory) SearchMulti(_ context.Context, q core.TokenVecs, k int, minScore float32, filters map[string]any) ([]Scored, error) {
+	return m.topK(k, minScore, func(r Record) (float32, bool) {
 		if r.Tokens.Len() == 0 {
 			return 0, false
 		}
@@ -90,7 +90,7 @@ func (m *Memory) SearchMulti(_ context.Context, q core.TokenVecs, k int, filters
 	}, filters), nil
 }
 
-func (m *Memory) topK(k int, score func(Record) (float32, bool), filters map[string]any) []Scored {
+func (m *Memory) topK(k int, minScore float32, score func(Record) (float32, bool), filters map[string]any) []Scored {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var scored []Scored
@@ -99,12 +99,19 @@ func (m *Memory) topK(k int, score func(Record) (float32, bool), filters map[str
 			continue
 		}
 		s, ok := score(r)
-		if !ok {
+		if !ok || s < minScore {
 			continue
 		}
 		scored = append(scored, Scored{Rec: r, Score: s})
 	}
-	sort.Slice(scored, func(i, j int) bool { return scored[i].Score > scored[j].Score })
+	// Break score ties by ID: recs is a map, so without a total order the same
+	// query could rank tied records differently from one call to the next.
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].Score != scored[j].Score {
+			return scored[i].Score > scored[j].Score
+		}
+		return scored[i].Rec.ID < scored[j].Rec.ID
+	})
 	if k > 0 && len(scored) > k {
 		scored = scored[:k]
 	}
