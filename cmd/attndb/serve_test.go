@@ -443,7 +443,7 @@ func TestToolRegistration(t *testing.T) {
 			t.Fatalf("registering a tool panicked (bad schema tag?): %v", r)
 		}
 	}()
-	mcp.AddTool(server, &mcp.Tool{Name: "search_vault", Description: "d"}, svc.search)
+	mcp.AddTool(server, &mcp.Tool{Name: "search_passages", Description: "d"}, svc.searchPassages)
 	mcp.AddTool(server, &mcp.Tool{Name: "search_docs", Description: "d"}, svc.searchDocs)
 	mcp.AddTool(server, &mcp.Tool{Name: "list_docs", Description: "d"}, svc.listDocs)
 	mcp.AddTool(server, &mcp.Tool{Name: "read_doc", Description: "d"}, svc.readDoc)

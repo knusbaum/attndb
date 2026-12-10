@@ -16,7 +16,7 @@ description: >
 The point of this skill: the corpus should *accumulate what you learn*. Every
 research interaction should either **reuse** prior knowledge or **add** to it — a
 ratchet, so the user stops re-researching things they (or you) already worked
-out. It pairs the `search_vault` read path with the `write_doc`/`edit_doc` write
+out. It pairs the `search_docs` read path with the `write_doc`/`edit_doc` write
 path (see also the `attndb-search` skill for query technique).
 
 Capture is **autonomous**: when material clears the bar below, write it without
@@ -25,10 +25,11 @@ first — but do tell the user after.
 
 ## 1. Search-first (before researching)
 
-Before starting research from scratch, `search_vault` the question. On a
-confident hit (top score above the calibrated gate), `read_doc` the cited file
-(results are `path` + a start line) and **use or extend** it rather than redoing
-the work. This half needs nothing new — it works today.
+Before starting research from scratch, `search_docs` the question. On a
+confident hit (top score above the calibrated gate), `read_doc` the document
+(at a match's start line) and **use or extend** it rather than redoing the
+work. Check the results' `modified` times too: the newest relevant note is
+usually the one to build on.
 
 ## 2. The capture threshold — protect precision
 
@@ -50,7 +51,8 @@ about *what* to record matters more than the writing.
 
 ## 3. Dedup — update in place, don't clone
 
-Always `search_vault` the topic before writing. Semantic search can miss an
+Always `search_docs` the topic before writing: it answers "is there already a
+note on this?" directly, one result per document. Semantic search can miss an
 existing note it should have caught (paraphrase mismatch, a thin note with
 little to match on) — if you have a good guess at the filename or folder (a
 dated note, a known topic slug), also `list_docs` it (e.g.
@@ -98,7 +100,7 @@ stand alone:
 ## 6. Confirm, then notify
 
 `write_doc` is eventually-consistent: the note becomes searchable a beat after
-it's written, not instantly. If you want to confirm it landed, `search_vault`
+it's written, not instantly. If you want to confirm it landed, `search_docs`
 for it again after a moment (retry briefly) rather than expecting an immediate
 hit. Then tell the user **one line**:
 

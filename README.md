@@ -79,7 +79,8 @@ Authorization grants **all tools**, including writes/deletes; it is not the
 
 | Tool | What it does |
 |---|---|
-| `search_vault(query, k?, min?)` | Semantic search. Ranked hits with path, matched line range, a calibrated score, and a snippet. A low top score means no confident match. |
+| `search_docs(query, k?, min?, per_doc?)` | The default search. One result per document, ranked by its best match: a calibrated score, last-modified time, how many spans matched per retrieval pass, and its top matches (line range, section heading, snippet). A low top score means no confident match. |
+| `search_passages(query, k?, min?)` | Passage-level search, for when you want specific passages rather than documents: matches ranked across all documents, any number from one document. |
 | `list_docs(pattern?, limit?)` | List documents, optionally glob-filtered (`*`, `**`, `?`), most-recently-modified first. Browsing, not content search. |
 | `read_doc(path, offset?, limit?)` | Read a document's exact text, paged. |
 | `write_doc(path, content, append?)` | Create, overwrite, or (`append: true`) add to the end of a document. |
@@ -107,7 +108,7 @@ without being asked each time:
 
 ```markdown
 ## Vault: search first, capture after
-1. Before researching a topic from scratch, call attndb `search_vault` first; on
+1. Before researching a topic from scratch, call attndb `search_docs` first; on
    a confident match, `read_doc` it and use/extend it rather than redoing the
    work. Cite path:line.
 2. After substantial research (multi-source work, a synthesized conclusion, a
@@ -131,7 +132,7 @@ Set these in `.env` (see `.env.example`); each has a working default so
 | `ATTNDB_NS` | `vault` | collection namespace — isolates this index from others sharing the same Qdrant |
 | `ATTNDB_POLL` | `30s` | change-detection interval (a container has no native file-change events) |
 | `ATTNDB_RESYNC` | `5m` | full-resync backstop for bulk/directory changes the poller can miss |
-| `ATTNDB_MIN` | `0` | default relevance gate for `search_vault` (`0` = no gate) |
+| `ATTNDB_MIN` | `0` | default relevance gate for `search_docs` and `search_passages` (`0` = no gate) |
 
 ## Further reading
 

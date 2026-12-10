@@ -39,14 +39,14 @@ func main() {
 	defer sess.Close()
 
 	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "search_vault",
+		Name:      "search_docs",
 		Arguments: map[string]any{"query": query, "k": k},
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "call:", err)
 		os.Exit(1)
 	}
-	// StructuredContent is the typed searchOutput; print it as compact JSON.
+	// StructuredContent is the typed searchDocsOutput; print it as compact JSON.
 	b, _ := json.Marshal(res.StructuredContent)
 	fmt.Println(string(b))
 }

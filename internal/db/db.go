@@ -269,11 +269,21 @@ type DocResult struct {
 	DocID string
 	Score float32 // the best peak's score
 	// Peaks are all of the document's peaks, best first (Peaks[0].Score ==
-	// Score). Callers apply their own relevance gate to these.
-	Peaks []core.Result
+	// Score).
+	Peaks []DocPeak
 	// PassHits counts, per pass name, the recalled candidates in this
 	// document that contributed weight (> 0) to the heatmap.
 	PassHits map[string]int
+}
+
+// DocPeak is one heatmap peak within a DocResult.
+type DocPeak struct {
+	Span  core.Span
+	Score float32
+	// Passes names (sorted) every pass with a contributing candidate that
+	// overlaps this peak: the evidence behind it. A peak backed only by a
+	// whole-document pass is that pass's flat prior, not a located match.
+	Passes []string
 }
 
 // SearchDocs runs the same recall and fusion as Search, then returns one
@@ -292,17 +302,28 @@ func (d *DB) SearchDocs(ctx context.Context, q core.Query, limit int) ([]DocResu
 			dr = &DocResult{DocID: r.DocID, Score: r.Score, PassHits: map[string]int{}}
 			byDoc[r.DocID] = dr
 		}
-		dr.Peaks = append(dr.Peaks, r)
+		dr.Peaks = append(dr.Peaks, DocPeak{Span: r.Span, Score: r.Score})
 	}
 	for _, pe := range ex {
 		for _, c := range pe.Cands {
-			if dr := byDoc[c.DocID]; dr != nil && c.Contribution > 0 {
-				dr.PassHits[pe.Pass]++
+			dr := byDoc[c.DocID]
+			if dr == nil || c.Contribution <= 0 {
+				continue
+			}
+			dr.PassHits[pe.Pass]++
+			for i := range dr.Peaks {
+				pk := &dr.Peaks[i]
+				if c.Span.Overlaps(pk.Span) && !contains(pk.Passes, pe.Pass) {
+					pk.Passes = append(pk.Passes, pe.Pass)
+				}
 			}
 		}
 	}
 	out := make([]DocResult, 0, len(byDoc))
 	for _, dr := range byDoc {
+		for i := range dr.Peaks {
+			sort.Strings(dr.Peaks[i].Passes)
+		}
 		out = append(out, *dr)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -315,6 +336,15 @@ func (d *DB) SearchDocs(ctx context.Context, q core.Query, limit int) ([]DocResu
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 // PassExplain is one pass's contribution to a query: its weight and the

@@ -223,6 +223,26 @@ func TestSearchDocsOneResultPerDoc(t *testing.T) {
 	if mid.PassHits["tok"] != 1 || mid.PassHits["doc"] != 1 {
 		t.Fatalf("mid pass hits = %v, want tok=1 doc=1", mid.PassHits)
 	}
+	// mid's whole-doc deposit spans 0-1000 under its one tok match at 0-50:
+	// the peak on the match carries both passes; the rest of the document is
+	// whole-doc prior only.
+	var onMatch, priorOnly int
+	for _, pk := range mid.Peaks {
+		switch fmt.Sprint(pk.Passes) {
+		case "[doc tok]":
+			onMatch++
+		case "[doc]":
+			priorOnly++
+		default:
+			t.Fatalf("mid peak %+v: unexpected passes", pk)
+		}
+	}
+	if onMatch != 1 || priorOnly == 0 {
+		t.Fatalf("mid peaks: %d on the match, %d prior-only; want 1 and >0 (%+v)", onMatch, priorOnly, mid.Peaks)
+	}
+	if mid.Peaks[0].Span != (core.Span{Start: 0, End: 50}) {
+		t.Fatalf("mid best peak = %v, want the tok match 0-50", mid.Peaks[0].Span)
+	}
 
 	if docs, _ := d.SearchDocs(ctx, core.Query{Text: "q"}, 1); len(docs) != 1 || docs[0].DocID != "big" {
 		t.Fatalf("limit 1: got %+v", docs)

@@ -48,7 +48,7 @@ func runServe(args []string) error {
 	idle := fs.Duration("recal-idle", 2*time.Minute, "after edits settle, recalibrate if at least -recal-floor docs changed")
 	floor := fs.Int("recal-floor", 5, "minimum changed docs before the idle debounce recalibrates (small edits ride the staleness cap)")
 	maxStale := fs.Duration("recal-max-stale", time.Hour, "recalibrate at most this often when any change is pending (staleness cap)")
-	defMin := fs.Float64("min", 0, "default relevance gate for search_vault (0 = no gate)")
+	defMin := fs.Float64("min", 0, "default relevance gate for search_docs and search_passages (0 = no gate)")
 	debugAddr := fs.String("debug-addr", "", "if set, serve net/http/pprof + debug on this address (e.g. localhost:6060)")
 	memlog := fs.Duration("memlog", 5*time.Minute, "interval to log Go memstats + process RSS (0 disables); the rss-minus-Go-heap gap is native/ONNX memory")
 	fs.Parse(args)
@@ -169,31 +169,37 @@ func runServe(args []string) error {
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "attndb", Version: "0.1.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
-		Name: "search_vault",
-		Description: "Search the user's indexed document vault (their personal notes / knowledge corpus). " +
-			"Reach for this before answering any question the user's own notes might cover — prefer a " +
-			"search over guessing about their specific material. Phrase queries as natural language with " +
-			"specific, entity-rich terms (names, error codes, distinctive nouns); it matches meaning, not " +
-			"exact keywords. Returns ranked matches best-first, each with a document path, the line range of " +
-			"the match, a calibrated score, and a snippet. To read more around a match, call read_doc with " +
-			"the path and start line. Scores are calibrated: a low top score means no confident match — say " +
-			"you found nothing relevant rather than dressing up a weak hit. Use a small k (3–5) for focused " +
-			"questions; larger only when surveying. Always cite the path and line so the user can verify.",
-	}, svc.search)
-	mcp.AddTool(server, &mcp.Tool{
 		Name: "search_docs",
-		Description: "Find which documents in the user's vault cover a topic: like search_vault, but returns " +
-			"one result per document instead of per matching passage, so a single long note can't fill every " +
-			"slot. Use it to survey (\"what do I have on X?\", \"where did we work on Y?\") before reading, " +
-			"and search_vault to pinpoint a passage. Each document comes with its best-match score " +
-			"(calibrated, same scale as search_vault), last-modified time, how many of its spans matched, " +
-			"broken down by retrieval pass " +
-			"(tok-section = token-level, para = paragraph, doc = whole document: matches only at the doc level " +
-			"mean topically related, not discussed), and its top 3 matches with line ranges, section heading " +
-			"and snippet. Ranking is by relevance, not date: for \"latest\" questions, compare the modified " +
-			"times or use list_docs. Read a document with read_doc at a match's start line. A low top score " +
-			"means no confident match.",
+		Description: "Search the user's indexed document vault (their personal notes / knowledge corpus). " +
+			"This is the default search: reach for it before answering any question the user's own notes " +
+			"might cover — prefer a search over guessing about their specific material. Returns one result " +
+			"per document, ranked by its best match, so one long note can't crowd out the others. Phrase " +
+			"queries as natural language with specific, entity-rich terms (names, error codes, distinctive " +
+			"nouns); it matches meaning, not exact keywords. Each document comes with its best-match score, " +
+			"last-modified time, how many of its spans matched broken down by retrieval pass (tok-section = " +
+			"token-level, para = paragraph, doc = whole document), and up to per_doc (default 3) best matches " +
+			"with line range, section heading and snippet. A document matched only by the whole-document pass " +
+			"is topically related but has no specific passage, so it lists no matches. Scores are calibrated: " +
+			"a low top score means no confident match — say you found nothing relevant rather than dressing " +
+			"up a weak hit. Ranking is by relevance, not date: for \"latest\" or \"recent\" questions, compare " +
+			"the modified times or use list_docs. Use a small k (3–5) for focused questions, larger when " +
+			"surveying. To read more, call read_doc with the path and a match's start line; to collect many " +
+			"passages regardless of which document they are in, use search_passages. Always cite the path and " +
+			"line so the user can verify.",
 	}, svc.searchDocs)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "search_passages",
+		Description: "Find the best-matching individual passages in the user's vault, ranked across all " +
+			"documents, with no limit on how many come from one document. A specialized tool: use it when " +
+			"you need passages rather than documents — e.g. every place a long note discusses X, or several " +
+			"facts from one investigation. For general vault search (what the user has on a topic, prior " +
+			"research, decisions), use search_docs instead: here a single long document can fill every slot " +
+			"and hide the others. Phrase queries as natural language with specific, entity-rich terms; it " +
+			"matches meaning, not exact keywords. Returns matches best-first, each with a document path, the " +
+			"line range of the match, a calibrated score (same scale as search_docs), and a snippet. A low " +
+			"top score means no confident match. To read more around a match, call read_doc with the path " +
+			"and start line. Always cite the path and line so the user can verify.",
+	}, svc.searchPassages)
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "list_docs",
 		Description: "List documents in the user's vault, optionally filtered by a glob `pattern` matched " +
@@ -202,8 +208,8 @@ func runServe(args []string) error {
 			"crosses `/`, `?` matches one character; omit `pattern` to list every document. Results are " +
 			"sorted most-recently-modified first. Use this to browse what exists, to check whether a document " +
 			"is already there before creating it (e.g. today's log), or to find a path when you don't have " +
-			"one from search_vault. This is a directory listing, not a content search — for that, use " +
-			"search_vault.",
+			"one from a search. This is a directory listing, not a content search — for that, use " +
+			"search_docs.",
 	}, svc.listDocs)
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "read_doc",
@@ -212,7 +218,8 @@ func runServe(args []string) error {
 			"passed straight back as edit_doc's `old_string`. The range you got is reported separately as " +
 			"`start_line`/`end_line`/`total_lines`. Reads from line `offset` (default 1) for up to `limit` " +
 			"lines (default 2000); page through a large document by advancing `offset` instead of pulling it " +
-			"all into context. Pairs with search_vault, which gives you a path and start line to read around. " +
+			"all into context. Pairs with search_docs and search_passages, which give you a path and start " +
+			"line to read around. " +
 			"Convention: read a document before editing it.",
 	}, svc.readDoc)
 	mcp.AddTool(server, &mcp.Tool{
@@ -429,15 +436,15 @@ func memLogLoop(ctx context.Context, every time.Duration) {
 	}
 }
 
-// --- search_vault tool ---
+// --- search_passages tool ---
 
-type searchInput struct {
+type passagesInput struct {
 	Query string  `json:"query" jsonschema:"the natural-language search query"`
 	K     int     `json:"k,omitempty" jsonschema:"maximum number of results (default 5)"`
 	Min   float64 `json:"min,omitempty" jsonschema:"drop results scoring below this calibrated threshold; omit to use the server default"`
 }
 
-type searchHit struct {
+type passageHit struct {
 	Path      string  `json:"path" jsonschema:"absolute vault path of the matching document"`
 	StartLine int     `json:"start_line" jsonschema:"1-based first line of the matched span"`
 	EndLine   int     `json:"end_line" jsonschema:"1-based last line of the matched span"`
@@ -445,11 +452,11 @@ type searchHit struct {
 	Snippet   string  `json:"snippet" jsonschema:"text of the matched span"`
 }
 
-type searchOutput struct {
-	Hits []searchHit `json:"hits" jsonschema:"ranked matches, best first"`
+type passagesOutput struct {
+	Hits []passageHit `json:"hits" jsonschema:"ranked matches, best first"`
 }
 
-func (s *vaultService) search(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, searchOutput, error) {
+func (s *vaultService) searchPassages(ctx context.Context, _ *mcp.CallToolRequest, in passagesInput) (*mcp.CallToolResult, passagesOutput, error) {
 	k := in.K
 	if k <= 0 {
 		k = 5
@@ -460,16 +467,16 @@ func (s *vaultService) search(ctx context.Context, _ *mcp.CallToolRequest, in se
 	}
 	results, err := s.db.Search(ctx, core.Query{Text: in.Query}, k)
 	if err != nil {
-		return nil, searchOutput{}, err
+		return nil, passagesOutput{}, err
 	}
 	results = gate(results, min)
 
-	hits := make([]searchHit, 0, len(results))
+	hits := make([]passageHit, 0, len(results))
 	var b strings.Builder
 	for i, r := range results {
 		sn, startLine, endLine := s.spanPreview(r.DocID, r.Span)
 		apiPath := "/" + filepath.ToSlash(r.DocID)
-		hits = append(hits, searchHit{
+		hits = append(hits, passageHit{
 			Path: apiPath, StartLine: startLine, EndLine: endLine,
 			Score: float64(r.Score), Snippet: sn,
 		})
@@ -479,15 +486,16 @@ func (s *vaultService) search(ctx context.Context, _ *mcp.CallToolRequest, in se
 	if text == "" {
 		text = "no confident match"
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, searchOutput{Hits: hits}, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, passagesOutput{Hits: hits}, nil
 }
 
 // --- search_docs tool ---
 
 type searchDocsInput struct {
-	Query string  `json:"query" jsonschema:"the natural-language search query"`
-	K     int     `json:"k,omitempty" jsonschema:"maximum number of documents (default 5)"`
-	Min   float64 `json:"min,omitempty" jsonschema:"drop documents whose best match scores below this calibrated threshold; omit to use the server default"`
+	Query  string  `json:"query" jsonschema:"the natural-language search query"`
+	K      int     `json:"k,omitempty" jsonschema:"maximum number of documents (default 5)"`
+	Min    float64 `json:"min,omitempty" jsonschema:"drop documents whose best match scores below this calibrated threshold; omit to use the server default"`
+	PerDoc int     `json:"per_doc,omitempty" jsonschema:"maximum matches to show per document (default 3)"`
 }
 
 type docMatch struct {
@@ -504,15 +512,16 @@ type docHit struct {
 	Score    float64        `json:"score" jsonschema:"the document's best match score (calibrated)"`
 	Matches  int            `json:"matches" jsonschema:"number of spans in this document that contributed to its score (the sum of pass_hits)"`
 	PassHits map[string]int `json:"pass_hits" jsonschema:"per retrieval pass (tok-section = token-level within sections, para = paragraph, doc = whole document), how many of the document's spans contributed"`
-	Top      []docMatch     `json:"top" jsonschema:"the best matches in this document, best first (at most 3)"`
+	Top      []docMatch     `json:"top" jsonschema:"the best located matches in this document, best first (at most per_doc); empty when only the whole-document pass matched"`
 }
 
 type searchDocsOutput struct {
 	Docs []docHit `json:"docs" jsonschema:"one entry per matching document, ranked by best match"`
 }
 
-// searchDocsTop is how many matches search_docs shows per document.
-const searchDocsTop = 3
+// searchDocsPerDoc is how many matches search_docs shows per document by
+// default.
+const searchDocsPerDoc = 3
 
 func (s *vaultService) searchDocs(ctx context.Context, _ *mcp.CallToolRequest, in searchDocsInput) (*mcp.CallToolResult, searchDocsOutput, error) {
 	k := in.K
@@ -522,6 +531,10 @@ func (s *vaultService) searchDocs(ctx context.Context, _ *mcp.CallToolRequest, i
 	min := in.Min
 	if min == 0 {
 		min = s.defMin
+	}
+	perDoc := in.PerDoc
+	if perDoc <= 0 {
+		perDoc = searchDocsPerDoc
 	}
 	results, err := s.db.SearchDocs(ctx, core.Query{Text: in.Query}, k)
 	if err != nil {
@@ -551,8 +564,11 @@ func (s *vaultService) searchDocs(ctx context.Context, _ *mcp.CallToolRequest, i
 			h.Matches += c
 		}
 		for _, pk := range r.Peaks {
-			if len(h.Top) == searchDocsTop {
+			if len(h.Top) == perDoc {
 				break
+			}
+			if !locatedMatch(pk) {
+				continue // whole-document prior, not a passage
 			}
 			sn, startLine, endLine := previewIn(text, pk.Span)
 			h.Top = append(h.Top, docMatch{
@@ -571,6 +587,19 @@ func (s *vaultService) searchDocs(ctx context.Context, _ *mcp.CallToolRequest, i
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, searchDocsOutput{Docs: hits}, nil
 }
 
+// locatedMatch reports whether a peak has evidence from a pass that locates
+// text (token-level or paragraph), not just the whole-document pass, whose
+// flat deposit spans the entire file and would otherwise surface the start of
+// the document as a "match".
+func locatedMatch(pk db.DocPeak) bool {
+	for _, p := range pk.Passes {
+		if p != wholeDocPass {
+			return true
+		}
+	}
+	return false
+}
+
 // writeDocHit renders one search_docs result for the text content block.
 func writeDocHit(b *strings.Builder, n int, h docHit) {
 	passes := make([]string, 0, len(h.PassHits))
@@ -584,6 +613,9 @@ func writeDocHit(b *strings.Builder, n int, h docHit) {
 	}
 	fmt.Fprintf(b, "%d. [%.3f] %s  (modified %s; %d matching spans: %s)\n",
 		n, h.Score, h.Path, mod, h.Matches, strings.Join(passes, ", "))
+	if len(h.Top) == 0 {
+		fmt.Fprintf(b, "   (whole-document match only: related, no specific passage)\n")
+	}
 	for _, m := range h.Top {
 		head := ""
 		if m.Heading != "" {

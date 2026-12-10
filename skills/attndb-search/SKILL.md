@@ -2,7 +2,7 @@
 name: attndb-search
 description: >
   Search the user's personal document vault / knowledge corpus (indexed by attndb,
-  exposed via the search_vault MCP tool) before answering from general knowledge or
+  exposed via the search_docs MCP tool) before answering from general knowledge or
   researching a topic from scratch. Use whenever a question might be covered by the
   user's own notes, prior research, decisions, or saved documents — people, projects,
   error codes, rationale, anything specific to them. Trigger it at the start of research
@@ -13,18 +13,29 @@ description: >
 # attndb-search — query the personal vault
 
 attndb indexes the user's document vault (for the primary user, an Obsidian note
-vault) and exposes `search_vault` — a semantic search returning calibrated
-relevance scores — plus `list_docs`, a plain directory listing (optionally
-glob-filtered) for when you need to browse or check what exists rather than
-match on meaning. This skill is about reaching for the right one at the right
-moment and reading the results correctly.
+vault) and exposes two semantic searches with calibrated relevance scores, plus
+`list_docs`, a plain directory listing (optionally glob-filtered) for when you
+need to browse or check what exists rather than match on meaning. This skill is
+about reaching for the right one at the right moment and reading the results
+correctly.
 
-**Search vs. list.** `search_vault` answers "what in the vault is relevant to
-this question" — use it for anything content-shaped. `list_docs` answers "what
-files are here" — use it to browse a folder, confirm a document already exists
-before creating it (e.g. today's log), or find a path when you don't have one
-from a search hit. Don't use `list_docs` to find content by topic; that's what
-search is for.
+**Which tool.**
+- **`search_docs` — the default.** Answers "which of the user's notes cover
+  this, and where in them". One result per document, so a single long note
+  can't crowd out the others. Start here for anything content-shaped.
+- **`search_passages` — specialized.** Answers "show me the best passages,
+  wherever they are", with any number from one document. Use it when you need
+  many specific passages, e.g. every place one long note discusses a topic.
+  Not as a general search: one long note can fill every slot and hide the
+  rest.
+- **`list_docs` — not a search.** Answers "what files are here": browse a
+  folder, confirm a document exists before creating it (e.g. today's log), find
+  a path, or find what changed recently (it sorts by modification time). Don't
+  use it to find content by topic.
+
+For "latest" or "what did we do recently on X": `search_docs` for the topic,
+then compare the results' `modified` times; `list_docs` if you need everything
+recent regardless of topic. Search ranks by relevance, not date.
 
 ## When to search
 
@@ -54,17 +65,31 @@ transient conversational back-and-forth.
 ## Parameters
 
 - `query` — the natural-language query.
-- `k` — max results. Use **3–5** for a focused answer; go larger (10+) only when
-  you're deliberately surveying what exists on a topic.
+- `k` — max results (documents for `search_docs`, passages for
+  `search_passages`). Use **3–5** for a focused answer; go larger (10+) only
+  when you're deliberately surveying what exists on a topic.
 - `min` — drop results below this calibrated score. Use it when a wrong answer is
   costly (you'd rather get "nothing" than a weak hit). Omit to use the server
   default.
+- `per_doc` (`search_docs` only) — matches shown per document (default 3).
+  Raise it to see more of one document's relevant passages.
 
 ## Reading the results — the important part
 
-Results are **spans**, not whole documents: each hit is a file path, the line
-range it matched (`start_line`/`end_line`), a **calibrated** score, and a text
-snippet.
+**`search_docs`** returns one entry per document: its `path`, `modified` time,
+a **calibrated** `score` (its best match), `matches` with a per-pass breakdown
+in `pass_hits`, and `top`, its best located matches (line range, section
+`heading`, snippet).
+- `pass_hits` says what kind of evidence there is: `tok-section` (token-level
+  hits inside a section) and `para` (paragraphs) point at specific text; `doc`
+  is whole-document similarity. A document with only a `doc` hit is topically
+  related but has no specific passage, and its `top` is empty: weak evidence.
+- `top` can be enough to answer from, but usually it tells you where to read.
+
+**`search_passages`** returns **spans**: each hit is a file path, the line range
+it matched (`start_line`/`end_line`), a **calibrated** score, and a snippet.
+
+Both use the same score scale.
 
 - **Scores are calibrated.** A **low top score means there is no confident
   match.** When that happens, say "I didn't find anything relevant in your vault"
@@ -78,8 +103,8 @@ A snippet is a fragment. For real synthesis — summarizing a note, quoting
 accurately, understanding surrounding context — **open the cited file** rather
 than answering from the snippet alone.
 
-Use **`read_doc`** with the hit's `path`, passing its `start_line` as `offset` to
-land on the matched region. It needs no host filesystem access, so it works from
+Use **`read_doc`** with the hit's `path`, passing a match's `start_line` as
+`offset` to land on the matched region. It needs no host filesystem access, so it works from
 any MCP client. It returns text **verbatim** and reports the range separately as
 `start_line`/`end_line`/`total_lines` — so if you go on to change the document,
 what you read can be handed straight to `edit_doc` as `old_string`.

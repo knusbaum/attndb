@@ -302,6 +302,10 @@ func encoders(kind string, dim int, modelDir, provider string) (core.MultiVector
 	}
 }
 
+// wholeDocPass names the whole-document pass. search_docs uses it to tell a
+// located match from that pass's document-wide prior.
+const wholeDocPass = "doc"
+
 // tuning carries the retrieval knobs exposed on the CLI for measurement/A-B.
 type tuning struct {
 	recallK           int
@@ -350,7 +354,7 @@ func assembleDB(multi core.MultiVectorEncoder, single core.SingleVectorEncoder, 
 		// document-level single-vector: a GENTLE whole-doc topical prior — kept
 		// low-weight so its flat deposit lifts the document without engulfing the
 		// localized peaks from the token/paragraph passes.
-		pass.NewSingleVectorPass("doc", chunk.WholeDoc(), single, p.doc, pass.WithWeight(t.wDoc)),
+		pass.NewSingleVectorPass(wholeDocPass, chunk.WholeDoc(), single, p.doc, pass.WithWeight(t.wDoc)),
 	}
 	return db.New(passes, db.WithRecallK(t.recallK), db.WithEpsilon(t.epsilon), db.WithPeakFraction(t.peak))
 }

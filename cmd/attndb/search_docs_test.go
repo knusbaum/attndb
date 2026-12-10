@@ -62,7 +62,7 @@ func TestSearchDocsTool(t *testing.T) {
 	if top.Modified == "" {
 		t.Error("modified time missing")
 	}
-	if len(top.Top) < 1 || len(top.Top) > searchDocsTop {
+	if len(top.Top) < 1 || len(top.Top) > searchDocsPerDoc {
 		t.Errorf("matches = %d, top = %d entries", top.Matches, len(top.Top))
 	}
 	sum := 0
@@ -84,6 +84,23 @@ func TestSearchDocsTool(t *testing.T) {
 		t.Error("pass hits missing")
 	}
 
+	for _, m := range top.Top {
+		if m.Heading == "" && m.StartLine == 1 && strings.HasPrefix(m.Snippet, "# Retries") {
+			t.Errorf("a whole-document prior surfaced as a match: %+v", m)
+		}
+	}
+
+	// per_doc caps the matches shown per document.
+	_, one, err := svc.searchDocs(context.Background(), nil, searchDocsInput{Query: "retry backoff", K: 5, PerDoc: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range one.Docs {
+		if len(d.Top) > 1 {
+			t.Fatalf("per_doc 1: %s shows %d matches", d.Path, len(d.Top))
+		}
+	}
+
 	// A gate above every score yields no documents.
 	_, gated, err := svc.searchDocs(context.Background(), nil, searchDocsInput{Query: "retry backoff", Min: 1e9})
 	if err != nil {
@@ -91,5 +108,29 @@ func TestSearchDocsTool(t *testing.T) {
 	}
 	if len(gated.Docs) != 0 {
 		t.Fatalf("gate 1e9: want no docs, got %d", len(gated.Docs))
+	}
+}
+
+// TestLocatedMatch checks the filter that keeps the whole-document pass's
+// document-wide prior out of search_docs' matches.
+func TestLocatedMatch(t *testing.T) {
+	cases := []struct {
+		passes []string
+		want   bool
+	}{
+		{nil, false},
+		{[]string{wholeDocPass}, false},
+		{[]string{wholeDocPass, "para"}, true},
+		{[]string{"tok-section"}, true},
+	}
+	for _, c := range cases {
+		if got := locatedMatch(db.DocPeak{Passes: c.passes}); got != c.want {
+			t.Errorf("locatedMatch(%v) = %v, want %v", c.passes, got, c.want)
+		}
+	}
+	var b strings.Builder
+	writeDocHit(&b, 1, docHit{Path: "/a.md", PassHits: map[string]int{wholeDocPass: 1}, Matches: 1})
+	if !strings.Contains(b.String(), "whole-document match only") {
+		t.Errorf("doc-only result not labelled:\n%s", b.String())
 	}
 }
